@@ -846,10 +846,9 @@ window.updatePkgPrice = async function(gameId, pkgId) {
 window.deletePkg = async function(gameId, pkgId) {
     const game = catalog.find(g => g.id === gameId);
     if (!game) return;
-    const previousPackages = game.packages;
     game.packages = game.packages.filter(p => p.id !== pkgId);
     const saved = await saveCatalog();
-    if (!saved) { game.packages = previousPackages; return; }
+    if (!saved) return;
     renderGamesGrid();
     renderDevPackagesManager();
     devFeedbackEl.textContent = "تم حذف الباقة من قاعدة البيانات.";

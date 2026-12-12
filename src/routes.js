@@ -367,6 +367,9 @@ router.put('/admin/catalog', requireAuth, requireAdmin, requireCsrf, async (req,
 
   try {
     const catalog = await withTransaction(async client => {
+      // Serialize catalog writes across concurrent admin requests.
+      await client.query('SELECT pg_advisory_xact_lock(20261212, 1)');
+
       const activeSlugs = [];
       const seenSlugs = new Set();
 
