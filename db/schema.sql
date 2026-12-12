@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS orders (
   customer_name VARCHAR(100) NOT NULL,
   customer_mobile VARCHAR(20) NOT NULL,
   customer_email VARCHAR(254) NOT NULL,
+  player_id VARCHAR(200) NOT NULL DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
