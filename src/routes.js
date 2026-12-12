@@ -7,6 +7,7 @@ import { config } from './config.js';
 import { buildFawryCharge, createFawryCharge, verifyFawryNotification, fawryConfigured } from './fawry.js';
 import { newMerchantReference, money } from './security.js';
 import { persistCatalog } from './catalog.js';
+import { processFawryWebhook } from './fawry-webhook.js';
 
 export const router = express.Router();
 
@@ -225,44 +226,15 @@ router.post('/orders/:publicId/pay/fawry', requireAuth, requireCsrf, async (req,
 });
 
 router.post('/webhooks/fawry/v2', async (req, res) => {
-  if (!verifyFawryNotification(req.body)) return res.status(401).send('Invalid signature');
-  const body = req.body;
-  const result = await withTransaction(async client => {
-    const paymentResult = await client.query(
-      `SELECT p.*,o.id AS internal_order_id,o.total_piasters
-       FROM payments p JOIN orders o ON o.id=p.order_id
-       WHERE p.merchant_ref_num=$1 FOR UPDATE OF p,o`,
-      [String(body.merchantRefNumber)]
-    );
-    const payment = paymentResult.rows[0];
-    if (!payment) return { missing: true };
-    const receivedOrderAmount = Math.round(Number(body.orderAmount) * 100);
-    if (receivedOrderAmount !== Number(payment.total_piasters)) return { mismatch: true };
-    const status = String(body.orderStatus).toUpperCase();
-    if (status === 'PAID' && payment.status !== 'paid') {
-      await client.query(
-        `UPDATE payments SET status='paid',provider_ref_num=COALESCE($2,provider_ref_num),
-         provider_payload=$3,updated_at=NOW() WHERE id=$1`,
-        [payment.id, String(body.fawryRefNumber ?? body.referenceNumber ?? ''), JSON.stringify({ orderStatus: status, paymentMethod: body.paymentMethod })]
-      );
-      await client.query(
-        `UPDATE orders SET payment_status='paid',status='paid',updated_at=NOW() WHERE id=$1`,
-        [payment.internal_order_id]
-      );
-    } else if (['EXPIRED','CANCELED','FAILED'].includes(status) && payment.status !== 'paid') {
-      await client.query(
-        `UPDATE payments SET status=$2,provider_payload=$3,updated_at=NOW() WHERE id=$1`,
-        [payment.id, status === 'EXPIRED' ? 'expired' : 'failed', JSON.stringify({ orderStatus: status })]
-      );
-      await client.query(
-        `UPDATE orders SET payment_status='failed',updated_at=NOW() WHERE id=$1 AND payment_status<>'paid'`,
-        [payment.internal_order_id]
-      );
-    }
-    return { ok: true };
-  });
+  if (!verifyFawryNotification(req.body)) {
+    return res.status(401).send('Invalid signature');
+  }
+
+  const result = await processFawryWebhook(req.body, withTransaction);
+
   if (result.missing) return res.status(404).send('Unknown payment');
   if (result.mismatch) return res.status(409).send('Amount mismatch');
+
   res.status(200).send('OK');
 });
 
