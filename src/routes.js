@@ -155,31 +155,43 @@ router.get('/orders', requireAuth, async (req, res) => {
 
 router.post('/orders/:publicId/pay/fawry', requireAuth, requireCsrf, async (req, res) => {
   if (!fawryConfigured()) return res.status(503).json({ error: 'الدفع غير مفعّل حتى يتم إعداد حساب التاجر المعتمد' });
-  const orderResult = await pool.query(
-    `SELECT o.* FROM orders o WHERE o.public_id=$1 AND o.user_id=$2`,
-    [req.params.publicId, req.session.user.id]
-  );
-  const order = orderResult.rows[0];
-  if (!order) return res.status(404).json({ error: 'الطلب غير موجود' });
-  if (order.payment_status === 'paid') return res.status(409).json({ error: 'الطلب مدفوع بالفعل' });
-  if (order.payment_status === 'pending') return res.status(409).json({ error: 'يوجد طلب دفع قائم بالفعل' });
 
-  const lines = await pool.query(
-    'SELECT product_name,quantity FROM order_items WHERE order_id=$1 ORDER BY id',
-    [order.id]
-  );
-  const merchantRefNum = newMerchantReference();
-  const firstName = String(order.customer_name).slice(0, 100);
-  const itemName = lines.rows.map(x => x.product_name).join(', ').slice(0, 100);
-  const payload = buildFawryCharge({
-    merchantRefNum, amountPiasters: Number(order.total_piasters),
-    customerName: firstName, customerMobile: order.customer_mobile,
-    customerEmail: order.customer_email, itemName
-  });
+  // Lock the order while creating its provider charge. This prevents two
+  // simultaneous requests from creating two Fawry charges for one order.
+  const payment = await withTransaction(async client => {
+    const orderResult = await client.query(
+      `SELECT o.* FROM orders o
+       WHERE o.public_id=$1 AND o.user_id=$2
+       FOR UPDATE`,
+      [req.params.publicId, req.session.user.id]
+    );
+    const order = orderResult.rows[0];
+    if (!order) throw Object.assign(new Error('الطلب غير موجود'), { status: 404 });
+    if (order.payment_status === 'paid') {
+      throw Object.assign(new Error('الطلب مدفوع بالفعل'), { status: 409 });
+    }
+    if (order.payment_status === 'pending') {
+      throw Object.assign(new Error('يوجد طلب دفع قائم بالفعل'), { status: 409 });
+    }
 
-  const provider = await createFawryCharge(payload);
-  const providerRef = provider.referenceNumber ?? provider.fawryRefNumber ?? null;
-  await withTransaction(async client => {
+    const lines = await client.query(
+      'SELECT product_name,quantity FROM order_items WHERE order_id=$1 ORDER BY id',
+      [order.id]
+    );
+    const merchantRefNum = newMerchantReference();
+    const itemName = lines.rows.map(x => x.product_name).join(', ').slice(0, 100);
+    const payload = buildFawryCharge({
+      merchantRefNum,
+      amountPiasters: Number(order.total_piasters),
+      customerName: String(order.customer_name).slice(0, 100),
+      customerMobile: order.customer_mobile,
+      customerEmail: order.customer_email,
+      itemName
+    });
+
+    // The provider request is bounded by AbortSignal.timeout(15000).
+    const provider = await createFawryCharge(payload);
+    const providerRef = provider.referenceNumber ?? provider.fawryRefNumber ?? null;
     await client.query(
       `INSERT INTO payments(order_id,provider,merchant_ref_num,provider_ref_num,status,amount_piasters,provider_payload)
        VALUES($1,'fawry',$2,$3,'pending',$4,$5)`,
@@ -190,16 +202,23 @@ router.post('/orders/:publicId/pay/fawry', requireAuth, requireCsrf, async (req,
       `UPDATE orders SET payment_status='pending',updated_at=NOW() WHERE id=$1`,
       [order.id]
     );
+
+    return {
+      merchantRefNum,
+      providerRef,
+      totalPiasters: order.total_piasters,
+      provider
+    };
   });
 
   res.status(201).json({
     payment: {
-      provider: 'fawry', status: 'pending', merchantReference: merchantRefNum,
-      referenceNumber: providerRef, amount: money(order.total_piasters),
+      provider: 'fawry', status: 'pending', merchantReference: payment.merchantRefNum,
+      referenceNumber: payment.providerRef, amount: money(payment.totalPiasters),
       paymentMethod: config.FAWRY_PAYMENT_METHOD,
-      paymentUrl: provider.paymentDeepLink ?? null,
-      qrCode: provider.paymentQr ?? provider.qrCode ?? null,
-      expiresAt: provider.expirationTime ?? null
+      paymentUrl: payment.provider.paymentDeepLink ?? null,
+      qrCode: payment.provider.paymentQr ?? payment.provider.qrCode ?? null,
+      expiresAt: payment.provider.expirationTime ?? null
     }
   });
 });
